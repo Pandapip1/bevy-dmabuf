@@ -98,8 +98,14 @@ pub struct ImportedDmatexs(Arc<Mutex<HashMap<Handle<Image>, DmaImage>>>);
 #[derive(Debug)]
 enum DmaImage {
     UnImported(Dmatex, DropCallback, DmatexUsage),
-    Imported(ImportedTexture),
-    Applied(ImportedTexture),
+    Imported(ImportedTexture, Ownership),
+    Applied(ImportedTexture, Ownership),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ownership {
+    Foreign,
+    Acquired,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -153,10 +159,10 @@ impl ImportedDmatexs {
 
         let _span = debug_span!("inserting image handle").entered();
         #[expect(clippy::unwrap_used)]
-        self.0
-            .lock()
-            .unwrap()
-            .insert(handle.clone_weak(), DmaImage::Imported(tex));
+        self.0.lock().unwrap().insert(
+            handle.clone_weak(),
+            DmaImage::Imported(tex, Ownership::Foreign),
+        );
         handle
     }
 }
@@ -216,7 +222,7 @@ fn memory_barrier(
                 vk_dev.destroy_command_pool(command_pool, None);
                 return;
             };
-            let Ok(texes) = dmatexs
+            let Ok(mut texes) = dmatexs
                 .0
                 .lock()
                 .inspect_err(|e| error!("Unable to lock dmatexs: {e}"))
@@ -242,36 +248,67 @@ fn memory_barrier(
 
             let vk_submit_span = debug_span!("VK dmatex image acquire").entered();
             for image in texes
-                .iter()
-                .filter_map(|v| match v.1 {
+                .values()
+                .filter_map(|v| match v {
                     DmaImage::UnImported(_, _, _) => None,
-                    DmaImage::Imported(tex) | DmaImage::Applied(tex) => Some(tex),
+                    DmaImage::Imported(tex, ownership) | DmaImage::Applied(tex, ownership) => {
+                        Some((tex, *ownership))
+                    }
                 })
-                .filter_map(|i| {
+                .filter(|(_, ownership)| {
+                    matches!(queue_transfer_direction, ImageQueueTransfer::Acquire)
+                        || *ownership == Ownership::Acquired
+                })
+                .filter_map(|(i, _)| {
                     i.texture
                         .as_hal::<Vulkan, _, _>(|i| i.map(|i| i.raw_handle()))
                 })
             {
+                let (src_stage, dst_stage) = match queue_transfer_direction {
+                    ImageQueueTransfer::Acquire => (
+                        vk::PipelineStageFlags::TOP_OF_PIPE,
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                    ),
+                    ImageQueueTransfer::Release => (
+                        vk::PipelineStageFlags::ALL_COMMANDS,
+                        vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    ),
+                };
                 vk_dev.cmd_pipeline_barrier(
                     buffer,
-                    vk::PipelineStageFlags::TOP_OF_PIPE,
-                    vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+                    src_stage,
+                    dst_stage,
                     vk::DependencyFlags::empty(),
                     &[],
                     &[],
                     &[vk::ImageMemoryBarrier {
-                        src_access_mask: vk::AccessFlags::NONE,
-                        dst_access_mask: vk::AccessFlags::NONE,
-                        old_layout: vk::ImageLayout::GENERAL,
-                        new_layout: vk::ImageLayout::GENERAL,
-                        // TODO: might want to use vk::QUEUE_FAMILY_FOREIGN_EXT instead
+                        src_access_mask: match queue_transfer_direction {
+                            ImageQueueTransfer::Acquire => vk::AccessFlags::NONE,
+                            ImageQueueTransfer::Release => vk::AccessFlags::SHADER_READ,
+                        },
+                        dst_access_mask: match queue_transfer_direction {
+                            ImageQueueTransfer::Acquire => vk::AccessFlags::SHADER_READ,
+                            ImageQueueTransfer::Release => vk::AccessFlags::NONE,
+                        },
+                        old_layout: match queue_transfer_direction {
+                            ImageQueueTransfer::Acquire => vk::ImageLayout::GENERAL,
+                            ImageQueueTransfer::Release => {
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            }
+                        },
+                        new_layout: match queue_transfer_direction {
+                            ImageQueueTransfer::Acquire => {
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                            }
+                            ImageQueueTransfer::Release => vk::ImageLayout::GENERAL,
+                        },
                         src_queue_family_index: match queue_transfer_direction {
-                            ImageQueueTransfer::Acquire => vk::QUEUE_FAMILY_EXTERNAL,
+                            ImageQueueTransfer::Acquire => vk::QUEUE_FAMILY_FOREIGN_EXT,
                             ImageQueueTransfer::Release => dev.queue_family_index(),
                         },
                         dst_queue_family_index: match queue_transfer_direction {
                             ImageQueueTransfer::Acquire => dev.queue_family_index(),
-                            ImageQueueTransfer::Release => vk::QUEUE_FAMILY_EXTERNAL,
+                            ImageQueueTransfer::Release => vk::QUEUE_FAMILY_FOREIGN_EXT,
                         },
                         image,
                         subresource_range: vk::ImageSubresourceRange {
@@ -350,6 +387,15 @@ fn memory_barrier(
             };
             vk_dev.destroy_semaphore(timeline_semaphore, None);
             vk_dev.destroy_command_pool(command_pool, None);
+            if matches!(queue_transfer_direction, ImageQueueTransfer::Acquire) {
+                for image in texes.values_mut() {
+                    if let DmaImage::Imported(_, ownership) | DmaImage::Applied(_, ownership) =
+                        image
+                    {
+                        *ownership = Ownership::Acquired;
+                    }
+                }
+            }
         })
     };
 }
@@ -365,7 +411,7 @@ fn insert_dmatex_into_gpu_images(
     for handle in handles {
         // filter out outdated dmatexs
         if gpu_images.get(&handle).is_none() {
-            if matches!(imported.get(&handle), Some(DmaImage::Applied(_))) {
+            if matches!(imported.get(&handle), Some(DmaImage::Applied(_, _))) {
                 imported.remove(&handle);
             }
             continue;
@@ -376,7 +422,7 @@ fn insert_dmatex_into_gpu_images(
             match import_texture(&device, dmabuf, on_drop, usage) {
                 Ok(tex) => {
                     debug!("imported dmatex");
-                    imported.insert(handle.clone(), DmaImage::Imported(tex));
+                    imported.insert(handle.clone(), DmaImage::Imported(tex, Ownership::Foreign));
                 }
                 Err(err) => {
                     error!("failed to import dmatex: {err}");
@@ -389,7 +435,8 @@ fn insert_dmatex_into_gpu_images(
             continue;
         };
 
-        if let Some(DmaImage::Imported(tex) | DmaImage::Applied(tex)) = imported.get(&handle) {
+        if let Some(DmaImage::Imported(tex, _) | DmaImage::Applied(tex, _)) = imported.get(&handle)
+        {
             debug!("setting texture view!");
             render_tex.texture_view = tex.texture_view.clone();
             render_tex.size = tex.texture.size();
@@ -398,8 +445,8 @@ fn insert_dmatex_into_gpu_images(
         } else {
             error!("unreachable");
         }
-        if let Some(DmaImage::Imported(tex)) = imported.remove(&handle) {
-            imported.insert(handle, DmaImage::Applied(tex));
+        if let Some(DmaImage::Imported(tex, ownership)) = imported.remove(&handle) {
+            imported.insert(handle, DmaImage::Applied(tex, ownership));
         }
     }
 }
@@ -785,9 +832,11 @@ pub fn import_texture(
         )
     };
     let wgpu_texture = unsafe {
-        device
-            .wgpu_device()
-            .create_texture_from_hal::<Vulkan>(texture, &wgpu_desc)
+        device.wgpu_device().create_texture_from_hal::<Vulkan>(
+            texture,
+            &wgpu_desc,
+            TextureUses::RESOURCE,
+        )
     };
     let texture = Texture::from(wgpu_texture);
     let texture_view = texture.create_view(&TextureViewDescriptor {

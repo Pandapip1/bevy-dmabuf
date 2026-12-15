@@ -12,6 +12,7 @@ pub fn required_device_extensions() -> Vec<&'static CStr> {
         ash::ext::external_memory_dma_buf::NAME,
         ash::khr::external_memory_fd::NAME,
         ash::khr::external_memory::NAME,
+        ash::ext::queue_family_foreign::NAME,
         ash::khr::swapchain::NAME,
     ]
 }
