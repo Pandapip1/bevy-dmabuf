@@ -1,0 +1,14 @@
+[package]
+name = "device-extension-tests"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[[test]]
+name = "device_extensions"
+path = "device_extensions.rs"
+
+[dependencies]
+ash = { version = "0.38.0", default-features = false }

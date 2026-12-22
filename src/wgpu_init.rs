@@ -49,7 +49,7 @@ use color_eyre::eyre::bail;
 use wgpu::hal::Api;
 use wgpu::hal::api::Vulkan;
 
-use crate::required_device_extensions;
+use crate::device_extensions::DeviceExtensions;
 
 #[cfg(not(target_os = "android"))]
 const VK_TARGET_VERSION_ASH: u32 = ash::vk::make_api_version(0, 1, 2, 0);
@@ -70,7 +70,7 @@ fn init_graphics(
     let mut instance_extensions =
         <Vulkan as Api>::Instance::desired_extensions(&vk_entry, VK_TARGET_VERSION_ASH, flags)?;
     instance_extensions.dedup();
-    let mut device_extensions = vec![
+    let device_extensions = vec![
         // #[cfg(target_os = "android")]
         ash::khr::draw_indirect_count::NAME,
         ash::khr::timeline_semaphore::NAME,
@@ -81,9 +81,6 @@ fn init_graphics(
         #[cfg(target_os = "macos")]
         ash::ext::metal_objects::NAME,
     ];
-    device_extensions.extend(required_device_extensions());
-    device_extensions.extend(additional_device_extensions);
-    device_extensions.dedup();
 
     let vk_instance = unsafe {
         let extensions_cchar: Vec<_> = instance_extensions.iter().map(|s| s.as_ptr()).collect();
@@ -187,15 +184,19 @@ fn init_graphics(
     let wgpu_features = wgpu_exposed_adapter.features;
     debug!("wgpu features: {wgpu_features:#?}");
 
-    let enabled_extensions = wgpu_exposed_adapter
-        .adapter
-        .required_device_extensions(wgpu_features);
+    let enabled_extensions = DeviceExtensions::new(
+        device_extensions,
+        additional_device_extensions,
+        wgpu_exposed_adapter
+            .adapter
+            .required_device_extensions(wgpu_features),
+    );
 
     let wgpu_open_device = {
-        let extensions_cchar: Vec<_> = device_extensions.iter().map(|s| s.as_ptr()).collect();
+        let extensions_cchar = enabled_extensions.as_ptrs();
         let mut enabled_phd_features = wgpu_exposed_adapter
             .adapter
-            .physical_device_features(&enabled_extensions, wgpu_features);
+            .physical_device_features(enabled_extensions.as_slice(), wgpu_features);
         let family_index = 0;
         let family_info = ash::vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family_index)
@@ -218,7 +219,7 @@ fn init_graphics(
             wgpu_exposed_adapter.adapter.device_from_raw(
                 vk_device,
                 None,
-                &enabled_extensions,
+                enabled_extensions.as_slice(),
                 wgpu_features,
                 &wgpu::MemoryHints::Performance,
                 family_info.queue_family_index,
