@@ -11,28 +11,27 @@ pub fn required_device_extensions() -> Vec<&'static CStr> {
     ]
 }
 
-pub(crate) struct DeviceExtensions {
-    vulkan: Vec<&'static CStr>,
-    wgpu: Vec<&'static CStr>,
-}
+pub(crate) struct DeviceExtensions(Vec<&'static CStr>);
 
 impl DeviceExtensions {
     pub(crate) fn new(
-        mut vulkan: Vec<&'static CStr>,
+        mut enabled: Vec<&'static CStr>,
         additional: &[&'static CStr],
         wgpu: Vec<&'static CStr>,
     ) -> Self {
-        vulkan.extend(required_device_extensions());
-        vulkan.extend(additional);
-        vulkan.dedup();
-        Self { vulkan, wgpu }
+        enabled.extend(required_device_extensions());
+        enabled.extend(additional);
+        enabled.extend(wgpu);
+        enabled.sort_unstable();
+        enabled.dedup();
+        Self(enabled)
     }
 
     pub(crate) fn as_slice(&self) -> &[&'static CStr] {
-        &self.wgpu
+        &self.0
     }
 
     pub(crate) fn as_ptrs(&self) -> Vec<*const c_char> {
-        self.vulkan.iter().map(|name| name.as_ptr()).collect()
+        self.as_slice().iter().map(|name| name.as_ptr()).collect()
     }
 }
