@@ -179,6 +179,7 @@ fn memory_barrier(
     unsafe {
         device.wgpu_device().as_hal::<Vulkan, _, _>(|dev| {
             let Some(dev) = dev else {
+                error!("Cannot transfer DMA-BUF ownership without a Vulkan device");
                 return;
             };
             let vk_dev = dev.raw_device();
@@ -234,12 +235,13 @@ fn memory_barrier(
                 return;
             }
 
-            let vk_submit_span = debug_span!("VK dmatex image acquire").entered();
+            let vk_submit_span = debug_span!("VK dmatex image transfer").entered();
             let transfers = queue_transfer_direction.record(texes.values_mut(), |tex| {
                 let Some(image) = tex
                     .texture
                     .as_hal::<Vulkan, _, _>(|i| i.map(|i| i.raw_handle()))
                 else {
+                    error!("Cannot transfer DMA-BUF ownership without a Vulkan image");
                     return false;
                 };
                 let (src_stage, dst_stage) = match queue_transfer_direction {

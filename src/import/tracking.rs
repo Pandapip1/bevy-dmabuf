@@ -24,18 +24,12 @@ impl<P, T> DmaImage<P, T> {
                 pending => Some(pending),
             };
         };
-        let image = match self {
-            Self::UnImported(pending) => Self::Imported(import(pending)?, Ownership::Foreign),
-            image => image,
+        let (tex, owner) = match self {
+            Self::UnImported(pending) => (import(pending)?, Ownership::Foreign),
+            Self::Imported(tex, owner) | Self::Applied(tex, owner) => (tex, owner),
         };
-        if let Self::Imported(tex, _) | Self::Applied(tex, _) = &image {
-            apply(target, tex);
-        }
-        if let Self::Imported(tex, ownership) = image {
-            Some(Self::Applied(tex, ownership))
-        } else {
-            None
-        }
+        apply(target, &tex);
+        Some(Self::Applied(tex, owner))
     }
 }
 
@@ -63,22 +57,20 @@ impl ImageQueueTransfer {
         images: impl Iterator<Item = &'a mut DmaImage<P, T>>,
         mut record: impl FnMut(&T) -> bool,
     ) -> RecordedTransfers<'a> {
+        let (source, destination) = match self {
+            Self::Acquire => (Ownership::Foreign, Ownership::Acquired),
+            Self::Release => (Ownership::Acquired, Ownership::Foreign),
+        };
         let mut owners = Vec::new();
         for image in images {
             let (tex, owner) = match image {
                 DmaImage::UnImported(_) => continue,
                 DmaImage::Imported(tex, owner) | DmaImage::Applied(tex, owner) => (tex, owner),
             };
-            if matches!(self, Self::Acquire) || *owner == Ownership::Acquired {
-                record(tex);
-            }
-            if matches!(self, Self::Acquire) {
+            if *owner == source && record(tex) {
                 owners.push(owner);
             }
         }
-        RecordedTransfers {
-            owners,
-            destination: Ownership::Acquired,
-        }
+        RecordedTransfers { owners, destination }
     }
 }
