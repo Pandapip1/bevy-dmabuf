@@ -1,0 +1,12 @@
+name: Imported image tracking
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustc --edition 2024 --test tests/import_tracking.rs -o "$RUNNER_TEMP/import_tracking"
+      - run: '"$RUNNER_TEMP/import_tracking"'

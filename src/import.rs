@@ -47,6 +47,10 @@ use crate::{
     wgpu_init::vulkan_to_wgpu,
 };
 
+mod tracking;
+
+use tracking::{DmaImage, ImageQueueTransfer, Ownership};
+
 pub struct DmabufImportPlugin;
 
 impl Plugin for DmabufImportPlugin {
@@ -93,20 +97,9 @@ pub enum DmatexRenderSystemSet {
 }
 
 #[derive(Resource, Clone, ExtractResource)]
-pub struct ImportedDmatexs(Arc<Mutex<HashMap<Handle<Image>, DmaImage>>>);
+pub struct ImportedDmatexs(Arc<Mutex<HashMap<Handle<Image>, TrackedImage>>>);
 
-#[derive(Debug)]
-enum DmaImage {
-    UnImported(Dmatex, DropCallback, DmatexUsage),
-    Imported(ImportedTexture, Ownership),
-    Applied(ImportedTexture, Ownership),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ownership {
-    Foreign,
-    Acquired,
-}
+type TrackedImage = DmaImage<(Dmatex, DropCallback, DmatexUsage), ImportedTexture>;
 
 #[derive(Clone, Copy, Debug)]
 pub enum DmatexUsage {
@@ -139,7 +132,7 @@ impl ImportedDmatexs {
         #[expect(clippy::unwrap_used)]
         self.0.lock().unwrap().insert(
             handle.clone_weak(),
-            DmaImage::UnImported(buf, DropCallback(on_drop), usage),
+            DmaImage::UnImported((buf, DropCallback(on_drop), usage)),
         );
         Ok(handle)
     }
@@ -176,11 +169,6 @@ fn release_dmatex_images(world: &mut World) {
     let device = world.resource::<RenderDevice>();
     let dmatexs = world.resource::<ImportedDmatexs>();
     memory_barrier(device, dmatexs, ImageQueueTransfer::Release);
-}
-
-enum ImageQueueTransfer {
-    Acquire,
-    Release,
 }
 
 fn memory_barrier(
@@ -247,23 +235,13 @@ fn memory_barrier(
             }
 
             let vk_submit_span = debug_span!("VK dmatex image acquire").entered();
-            for image in texes
-                .values()
-                .filter_map(|v| match v {
-                    DmaImage::UnImported(_, _, _) => None,
-                    DmaImage::Imported(tex, ownership) | DmaImage::Applied(tex, ownership) => {
-                        Some((tex, *ownership))
-                    }
-                })
-                .filter(|(_, ownership)| {
-                    matches!(queue_transfer_direction, ImageQueueTransfer::Acquire)
-                        || *ownership == Ownership::Acquired
-                })
-                .filter_map(|(i, _)| {
-                    i.texture
-                        .as_hal::<Vulkan, _, _>(|i| i.map(|i| i.raw_handle()))
-                })
-            {
+            let transfers = queue_transfer_direction.record(texes.values_mut(), |tex| {
+                let Some(image) = tex
+                    .texture
+                    .as_hal::<Vulkan, _, _>(|i| i.map(|i| i.raw_handle()))
+                else {
+                    return false;
+                };
                 let (src_stage, dst_stage) = match queue_transfer_direction {
                     ImageQueueTransfer::Acquire => (
                         vk::PipelineStageFlags::TOP_OF_PIPE,
@@ -321,7 +299,8 @@ fn memory_barrier(
                         ..Default::default()
                     }],
                 );
-            }
+                true
+            });
             drop(vk_submit_span);
             if vk_dev
                 .end_command_buffer(buffer)
@@ -387,15 +366,7 @@ fn memory_barrier(
             };
             vk_dev.destroy_semaphore(timeline_semaphore, None);
             vk_dev.destroy_command_pool(command_pool, None);
-            if matches!(queue_transfer_direction, ImageQueueTransfer::Acquire) {
-                for image in texes.values_mut() {
-                    if let DmaImage::Imported(_, ownership) | DmaImage::Applied(_, ownership) =
-                        image
-                    {
-                        *ownership = Ownership::Acquired;
-                    }
-                }
-            }
+            transfers.complete();
         })
     };
 }
@@ -409,45 +380,24 @@ fn insert_dmatex_into_gpu_images(
     let mut imported = imported.0.lock().unwrap();
     let handles = imported.keys().cloned().collect::<Vec<_>>();
     for handle in handles {
-        // filter out outdated dmatexs
-        if gpu_images.get(&handle).is_none() {
-            if matches!(imported.get(&handle), Some(DmaImage::Applied(_, _))) {
-                imported.remove(&handle);
-            }
-            continue;
-        }
-        if matches!(imported.get(&handle), Some(DmaImage::UnImported(_, _, _)))
-            && let Some(DmaImage::UnImported(dmabuf, on_drop, usage)) = imported.remove(&handle)
-        {
-            match import_texture(&device, dmabuf, on_drop, usage) {
-                Ok(tex) => {
-                    debug!("imported dmatex");
-                    imported.insert(handle.clone(), DmaImage::Imported(tex, Ownership::Foreign));
-                }
-                Err(err) => {
-                    error!("failed to import dmatex: {err}");
-                    continue;
-                }
-            }
-        }
-        let Some(render_tex) = gpu_images.get_mut(&handle) else {
-            warn!("invalid texture handle (unreachable)");
-            continue;
-        };
-
-        if let Some(DmaImage::Imported(tex, _) | DmaImage::Applied(tex, _)) = imported.get(&handle)
-        {
-            debug!("setting texture view!");
-            render_tex.texture_view = tex.texture_view.clone();
-            render_tex.size = tex.texture.size();
-            render_tex.mip_level_count = tex.texture.mip_level_count();
-            render_tex.texture = tex.texture.clone();
-        } else {
-            error!("unreachable");
-        }
-        if let Some(DmaImage::Imported(tex, ownership)) = imported.remove(&handle) {
-            imported.insert(handle, DmaImage::Applied(tex, ownership));
-        }
+        imported.entry(handle).and_replace_entry_with(|handle, image| {
+            image.prepare(
+                gpu_images.get_mut(handle),
+                |(dmabuf, on_drop, usage)| {
+                    import_texture(&device, dmabuf, on_drop, usage)
+                        .inspect(|_| debug!("imported dmatex"))
+                        .inspect_err(|err| error!("failed to import dmatex: {err}"))
+                        .ok()
+                },
+                |render_tex, tex| {
+                    debug!("setting texture view!");
+                    render_tex.texture_view = tex.texture_view.clone();
+                    render_tex.size = tex.texture.size();
+                    render_tex.mip_level_count = tex.texture.mip_level_count();
+                    render_tex.texture = tex.texture.clone();
+                },
+            )
+        });
     }
 }
 
